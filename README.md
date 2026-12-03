@@ -71,6 +71,7 @@ curl -fsS -X PUT -H 'Content-Type: application/json' \
 | Verbo | Caminho | Resultado |
 |------|---------|-----------|
 | `GET` | `/health` | `status`, `ready`, `busy`, `captures`, última foto, WakeLocks, erros |
+| `GET` | `/diagnostics` | diário persistente em JSONL (até aproximadamente 8 MiB) |
 | `GET` | `/settings` | valores atuais, faixas/step de zoom e EV, foco, exposição |
 | `GET` | `/photo.jpg` | **fotografia nova** em JPEG e cabeçalho `X-Capture-Time` UTC |
 | `PUT` | `/settings` | JSON parcial com `zoom`, `ev`, `focus` (`auto`/`locked`), `exposure` (`auto`/`locked`) |
@@ -132,10 +133,77 @@ criar-projeto.sh                                  Gera scaffolding Flutter Andro
 
 ## Diagnóstico
 
+O serviço grava eventos no logcat (tag `RemoteCam`) e em `files/diagnostics/`
+no armazenamento privado do app. São quatro arquivos de aproximadamente 2 MiB,
+com rotação, preservados ao reiniciar o serviço/processo e atualizar o APK.
+Desinstalar ou limpar os dados apaga o histórico. Horários `time` são UTC;
+`elapsedMs` usa o relógio monotônico desde o boot. `session` identifica cada
+instância do serviço e `pid` identifica o processo.
+
+A instrumentação inclui:
+
+- início/destruição do serviço, reinício sticky, remoção da tarefa e pressão de memória;
+- estado/erros da câmera, início, callback, tamanho e timeout das capturas;
+- conexões HTTP aceitas, requisições, término/duração, exceções e fila saturada;
+- mudanças do Wi-Fi e endereços de rede;
+- heartbeat a cada 30 s em uma thread independente da thread principal, com
+  estado da API, locks, idade do watchdog, rede, memória, Doze, economia de
+  energia, temperatura da bateria e estado térmico (Android 10+);
+- últimos cinco encerramentos de processo reportados pelo Android, registrados
+  ao iniciar o serviço (Android 11+). Os códigos `reason` são os de
+  [ApplicationExitInfo](https://developer.android.com/reference/android/app/ApplicationExitInfo).
+  Esse histórico depende dos registros disponíveis no sistema; não garante uma
+  causa precisa em todos os aparelhos.
+
+O `/health` acrescenta `session`, `pid`, `watchdogAgeMs` e `http` (thread/socket
+ativos, conexões aceitas/concluídas/rejeitadas, workers ativos, fila e última
+conexão aceita). `http.alive` verifica a thread de accept e o socket; não é um
+probe HTTP nem garante que os workers consigam responder.
+
+Instale o APK debug sem desinstalar a versão anterior:
+
 ```bash
-adb logcat -s CameraX:* Camera2CameraControl:* AndroidRuntime:* RemoteCam:*
-adb shell dumpsys activity services net.elbriga.remotecam
-adb shell dumpsys power | grep -A2 'RemoteCam'
+flutter build apk --debug
+adb install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
+
+Inicie o serviço na tela e deixe o cron rodar. Enquanto a API responde:
+
+```bash
+curl -fsS --connect-timeout 3 --max-time 30 \
+  http://10.0.1.23:8080/diagnostics -o remotecam.jsonl
+```
+
+**Quando ficar offline, antes de reiniciar o app**, conecte por USB e colete:
+
+```bash
+./scripts/collect-diagnostics.sh
+# Inclui diário via run-as (requer APK debug), logcat e dumpsys de
+# serviço, encerramentos, energia, Wi-Fi, conectividade e bateria.
+# Para acompanhar ao vivo:
+adb logcat -v threadtime -s RemoteCam:* AndroidRuntime:*
+```
+
+USB pode acordar o aparelho e alterar seu estado de energia. O diário anterior
+à conexão é a principal evidência. O script funciona sem a API e não reinicia
+o app. Se precisar abrir/iniciar o serviço depois, faça uma segunda coleta
+para incluir `previous_process_exit`. Os dumps completos podem conter dados
+de rede e de outros apps; revise antes de compartilhar.
+
+| Evidência | Hipótese a investigar |
+|---|---|
+| Heartbeat continua, Wi-Fi some ou IP muda, não há novos `http_accept` | rede, DHCP, roteador ou caminho entre Pi e celular |
+| Heartbeat continua e `watchdogAgeMs` cresce muito além de 10 s | thread principal atrasada/travada |
+| `activeWorkers` e `queued` elevados, aceites sem término, `http_rejected` | workers bloqueados, clientes lentos ou saturação |
+| `capture_start` seguido de `capture_timeout`, sem callback | câmera/driver ou executor de captura bloqueado |
+| Diário para abruptamente e surge nova sessão/PID | morte de processo ou reboot; consultar exit-info/logcat |
+| Grande `heartbeatGapMs` sem nova sessão | suspensão do aparelho ou atraso da thread; correlacionar energia e rede |
+| `http_accept_error`, `http_start_error` ou `http_restart` | falha do listener/bind; consultar a exceção |
+
+Ausência de `service_destroy` não prova crash: o Android pode matar o processo
+sem chamar `onDestroy`. O diário é gravado a cada evento, sem `fsync`; desligamento
+abrupto pode perder registros recentes. A retenção depende do volume de eventos.
+No Pi, preserve também stderr e o código de saída do curl: `http=000` sozinho
+não distingue timeout, conexão recusada e falha de conexão.
 
 A implementação acompanha APIs AndroidX CameraX 1.6.2, usando `LifecycleService` para gerenciar os recursos independentemente da UI. Para incluir gravação em microSD, ISO/shutter manuais, startup supervisionado ou streaming, prefira adicionar endpoints separados no futuro.

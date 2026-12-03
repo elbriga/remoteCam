@@ -12,7 +12,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.LinkProperties
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -71,7 +75,25 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
     @Volatile private var lastError: String? = null
     @Volatile private var focusMode: String = "auto"
     @Volatile private var exposureMode: String = "auto"
-    private var server: CameraHttpServer? = null
+    @Volatile private var server: CameraHttpServer? = null
+    private lateinit var diagnostics: Diagnostics
+    private val diagnosticExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var lastWatchdogMs = SystemClock.elapsedRealtime()
+    @Volatile private var lastHeartbeatMs = SystemClock.elapsedRealtime()
+    private var networkCallbackRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            diagnostics.event("network_available", JSONObject().put("network", network.toString()))
+        }
+        override fun onLost(network: Network) {
+            diagnostics.event("network_lost", JSONObject().put("network", network.toString()))
+        }
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            diagnostics.event("network_link_changed", JSONObject().put("network", network.toString())
+                .put("interface", properties.interfaceName)
+                .put("addresses", properties.linkAddresses.toString()))
+        }
+    }
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var cameraInitializing = false
@@ -81,6 +103,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        diagnostics = Diagnostics(this)
         try {
             createNotificationChannel()
             // Promove o servico a Foreground antes de abrir a camera.
@@ -92,21 +115,43 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         } catch (error: Exception) {
             state = "error"
             lastError = "Inicializacao: ${error.message}"
+            diagnostics.event("foreground_start_error", error = error)
             stopSelf()
             return
         }
+        diagnostics.event("service_create", JSONObject().put("androidSdk", Build.VERSION.SDK_INT)
+            .put("manufacturer", Build.MANUFACTURER).put("model", Build.MODEL))
+        diagnostics.previousExits()
         ensureLocks()
         try {
-            server = CameraHttpServer(this, PORT).also { it.start() }
+            server = CameraHttpServer(this, PORT, diagnostics).also { it.start() }
         } catch (error: Exception) {
             serverStartFailed = true
             lastError = "HTTP: ${error.message}"
+            diagnostics.event("http_start_error", error = error)
         }
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .registerNetworkCallback(android.net.NetworkRequest.Builder()
+                    .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).build(), networkCallback)
+            networkCallbackRegistered = true
+        }.onFailure { diagnostics.event("network_monitor_error", error = it) }
+        // Keep recording even if the main looper (and its recovery watchdog) stalls.
+        diagnosticExecutor.scheduleWithFixedDelay({
+            runCatching {
+                val now = SystemClock.elapsedRealtime()
+                diagnostics.event("heartbeat", diagnostics.snapshot().put("health", health())
+                    .put("heartbeatGapMs", now - lastHeartbeatMs))
+                lastHeartbeatMs = now
+            }.onFailure { diagnostics.event("heartbeat_error", error = it) }
+        }, 0, 30, TimeUnit.SECONDS)
         mainHandler.postDelayed(watchdog, WATCHDOG_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        diagnostics.event("service_start", JSONObject().put("startId", startId)
+            .put("flags", flags).put("stickyRestart", intent == null))
         initializeCamera()
         // START_STICKY: se o Android matar o processo por pressao de memoria,
         // o proprio sistema recria o servico (nao e um start em background).
@@ -115,6 +160,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
 
     private fun initializeCamera() {
         if (cameraInitializing || (state == "ready" && camera != null)) return
+        diagnostics.event("camera_initializing")
         cameraInitializing = true
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
@@ -130,6 +176,10 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
                 cameraProvider = provider
                 imageCapture = capture
                 camera = boundCamera
+                boundCamera.cameraInfo.cameraState.observe(this) { cameraState ->
+                    diagnostics.event("camera_state", JSONObject().put("type", cameraState.type.toString())
+                        .put("errorCode", cameraState.error?.code ?: JSONObject.NULL), cameraState.error?.cause)
+                }
                 state = "ready"
                 lastError = null
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
@@ -137,6 +187,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
             } catch (error: Exception) {
                 state = "error"
                 lastError = "CameraX: ${error.message}"
+                diagnostics.event("camera_initialize_error", error = error)
             } finally {
                 cameraInitializing = false
             }
@@ -175,8 +226,9 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
                     setReferenceCounted(false)
                     acquire()
                 }
+                diagnostics.event("cpu_lock_acquired")
             }
-        } catch (_: Exception) { }
+        } catch (error: Exception) { diagnostics.event("cpu_lock_error", error = error) }
         try {
             if (wifiLock == null || wifiLock?.isHeld == false) {
                 val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -184,18 +236,21 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
                     setReferenceCounted(false)
                     acquire()
                 }
+                diagnostics.event("wifi_lock_acquired")
             }
-        } catch (_: Exception) { }
+        } catch (error: Exception) { diagnostics.event("wifi_lock_error", error = error) }
     }
 
     private fun restartServer() {
+        diagnostics.event("http_restart")
         try {
             server?.stop()
-            server = CameraHttpServer(this, PORT).also { it.start() }
+            server = CameraHttpServer(this, PORT, diagnostics).also { it.start() }
             serverStartFailed = false
         } catch (error: Exception) {
             serverStartFailed = true
             lastError = "HTTP: ${error.message}"
+            diagnostics.event("http_start_error", error = error)
         }
     }
 
@@ -203,6 +258,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         override fun run() {
             val alive = instance === this@CameraForegroundService
             if (alive) {
+                lastWatchdogMs = SystemClock.elapsedRealtime()
                 ensureLocks()
                 if (!cameraInitializing && (state == "error" || camera == null)) {
                     state = "starting"
@@ -216,7 +272,13 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         }
     }
 
+    override fun diagnostics(): String = diagnostics.journal()
+
     override fun health(): JSONObject = JSONObject()
+        .put("session", diagnostics.session)
+        .put("pid", android.os.Process.myPid())
+        .put("watchdogAgeMs", SystemClock.elapsedRealtime() - lastWatchdogMs)
+        .put("http", server?.status() ?: JSONObject.NULL)
         .put("status", state)
         .put("ready", state == "ready")
         .put("busy", busy.get())
@@ -250,6 +312,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         if (state != "ready") throw ApiException(503, "camera not ready: $state")
         if (!busy.compareAndSet(false, true)) throw ApiException(409, "camera busy")
 
+        diagnostics.event("capture_start")
         val target = try {
             File.createTempFile("remotecam-", ".jpg", cacheDir)
         } catch (error: Exception) {
@@ -266,11 +329,13 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
                     override fun onImageSaved(saved: ImageCapture.OutputFileResults) {
                         try {
                             result = target.readBytes()
+                            diagnostics.event("capture_saved", JSONObject().put("bytes", result!!.size))
                             timestamp = Instant.now().toString()
                             lastCapture = timestamp
                             captures.incrementAndGet()
                             lastError = null
                         } catch (error: Exception) {
+                            diagnostics.event("capture_read_error", error = error)
                             failure = error.message ?: "erro ao ler JPEG"
                             lastError = failure
                         } finally {
@@ -280,6 +345,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
                         }
                     }
                     override fun onError(error: ImageCaptureException) {
+                        diagnostics.event("capture_error", JSONObject().put("code", error.imageCaptureError), error)
                         failure = error.message ?: "erro da camera"
                         lastError = failure
                         target.delete()
@@ -293,6 +359,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
             throw ApiException(500, error.message ?: "erro ao iniciar captura")
         }
         if (!latch.await(35, TimeUnit.SECONDS)) {
+            diagnostics.event("capture_timeout")
             // Mantem 'busy' ate o callback liberar a captura pendurada.
             throw ApiException(504, "capture timeout; tente reiniciar o servico")
         }
@@ -389,7 +456,22 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .isIgnoringBatteryOptimizations(packageName)
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        diagnostics.event("task_removed")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        diagnostics.event("trim_memory", JSONObject().put("level", level))
+        super.onTrimMemory(level)
+    }
+
     override fun onDestroy() {
+        diagnostics.event("service_destroy")
+        diagnosticExecutor.shutdownNow()
+        if (networkCallbackRegistered) runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(networkCallback)
+        }
         mainHandler.removeCallbacks(watchdog)
         instance = null
         state = "stopped"

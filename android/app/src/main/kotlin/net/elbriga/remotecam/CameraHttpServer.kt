@@ -8,6 +8,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -16,6 +18,7 @@ internal class ApiException(val code: Int, message: String) : Exception(message)
 internal data class Photo(val bytes: ByteArray, val timestamp: String)
 
 internal interface CameraApi {
+    fun diagnostics(): String
     fun health(): JSONObject
     fun settings(): JSONObject
     fun updateSettings(data: JSONObject): JSONObject
@@ -24,7 +27,8 @@ internal interface CameraApi {
 
 internal class CameraHttpServer(
     private val api: CameraApi,
-    private val port: Int
+    private val port: Int,
+    private val diagnostics: Diagnostics
 ) {
     private var socketServer: ServerSocket? = null
     private val workers = ThreadPoolExecutor(
@@ -33,7 +37,18 @@ internal class CameraHttpServer(
     )
     @Volatile private var running = false
 
-    val isAlive: Boolean get() = running
+    private var acceptThread: Thread? = null
+    private val accepted = AtomicLong()
+    private val completed = AtomicLong()
+    private val rejected = AtomicLong()
+    @Volatile private var lastAccepted: String? = null
+
+    val isAlive: Boolean get() = running && acceptThread?.isAlive == true && socketServer?.isClosed == false
+
+    fun status(): JSONObject = JSONObject().put("alive", isAlive)
+        .put("accepted", accepted.get()).put("completed", completed.get()).put("rejected", rejected.get())
+        .put("activeWorkers", workers.activeCount).put("queued", workers.queue.size)
+        .put("lastAccepted", lastAccepted ?: JSONObject.NULL)
 
     fun start() {
         val server = ServerSocket().apply {
@@ -42,23 +57,33 @@ internal class CameraHttpServer(
         }
         socketServer = server
         running = true
-        Thread({
+        acceptThread = Thread({
             while (running) {
                 try {
                     val client = server.accept()
+                    accepted.incrementAndGet()
+                    lastAccepted = java.time.Instant.now().toString()
+                    diagnostics.event("http_accept", JSONObject().put("peer", client.remoteSocketAddress.toString()))
                     try {
                         workers.execute { handle(client) }
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
+                        rejected.incrementAndGet()
+                        diagnostics.event("http_rejected", status(), error)
                         client.close()
                     }
-                } catch (_: Exception) {
-                    if (running) Thread.sleep(100)
+                } catch (error: Exception) {
+                    if (running) {
+                        diagnostics.event("http_accept_error", status(), error)
+                        Thread.sleep(1000)
+                    }
                 }
             }
         }, "remotecam-http-accept").apply { isDaemon = true; start() }
+        diagnostics.event("http_started", JSONObject().put("port", port))
     }
 
     fun stop() {
+        diagnostics.event("http_stopping", status())
         running = false
         try { socketServer?.close() } catch (_: Exception) { }
         workers.shutdownNow()
@@ -66,11 +91,17 @@ internal class CameraHttpServer(
 
     private fun handle(client: Socket) {
         client.use { socket ->
+            val start = SystemClock.elapsedRealtime()
+            var request = "(incomplete)"
+            var status = 200
+            var responseSent = false
             try {
                 socket.soTimeout = 45000
                 val input = BufferedInputStream(socket.getInputStream())
                 val output = BufferedOutputStream(socket.getOutputStream())
                 val requestLine = readLine(input) ?: return
+                request = requestLine.take(256)
+                diagnostics.event("http_request", JSONObject().put("request", request))
                 val firstLine = requestLine.split(' ')
                 if (firstLine.size < 3) throw ApiException(400, "invalid HTTP request")
                 val method = firstLine[0]
@@ -90,6 +121,8 @@ internal class CameraHttpServer(
                 if (!headersComplete) throw ApiException(431, "too many headers")
 
                 when (method to path) {
+                    "GET" to "/diagnostics" -> respond(output, 200, "application/x-ndjson; charset=utf-8",
+                        api.diagnostics().toByteArray(StandardCharsets.UTF_8))
                     "GET" to "/health" -> respondJson(output, 200, api.health())
                     "GET" to "/settings" -> respondJson(output, 200, api.settings())
                     "GET" to "/photo.jpg" -> {
@@ -112,14 +145,27 @@ internal class CameraHttpServer(
                             catch (_: Exception) { throw ApiException(400, "invalid JSON") }
                         respondJson(output, 200, api.updateSettings(json))
                     }
-                    else -> respondJson(output, 404, JSONObject().put("error", "unknown endpoint"))
+                    else -> {
+                        status = 404
+                        respondJson(output, status, JSONObject().put("error", "unknown endpoint"))
+                    }
                 }
+                responseSent = true
             } catch (error: ApiException) {
-                runCatching { respondJson(BufferedOutputStream(socket.getOutputStream()), error.code,
-                    JSONObject().put("error", error.message)) }
+                status = error.code
+                diagnostics.event("http_api_error", JSONObject().put("request", request).put("status", error.code), error)
+                responseSent = runCatching { respondJson(BufferedOutputStream(socket.getOutputStream()), error.code,
+                    JSONObject().put("error", error.message)) }.isSuccess
             } catch (error: Exception) {
-                runCatching { respondJson(BufferedOutputStream(socket.getOutputStream()), 500,
-                    JSONObject().put("error", error.message ?: error.javaClass.simpleName)) }
+                status = 500
+                diagnostics.event("http_io_error", JSONObject().put("request", request), error)
+                responseSent = runCatching { respondJson(BufferedOutputStream(socket.getOutputStream()), 500,
+                    JSONObject().put("error", error.message ?: error.javaClass.simpleName)) }.isSuccess
+            } finally {
+                completed.incrementAndGet()
+                diagnostics.event("http_finished", JSONObject().put("request", request)
+                    .put("status", status).put("responseSent", responseSent)
+                    .put("durationMs", SystemClock.elapsedRealtime() - start))
             }
         }
     }
