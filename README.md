@@ -40,7 +40,7 @@ flutter build apk --debug
 
 > Use `flutter build apk --release` apenas para testes locais se quiser. A configuração do pacote assina o release usando a **chave de debug**, não apropriada para distribuição pública.
 
-Ao abrir o RemoteCam, toque em **Iniciar serviço**, conceda permissão de câmera e de notificação se solicitado. Aguarde status `ready`, toque em **Testar foto**. Depois, bloqueie a tela normalmente. O serviço deve continuar ativo, com notificação persistente e conexões à API pela rede local.
+Ao abrir o RemoteCam, o serviço inicia automaticamente assim que a tela fica ativa. Conceda permissão de câmera e de notificação se solicitado. Se a inicialização falhar ou a permissão for negada, o erro aparece na tela e o botão **Iniciar serviço** permite tentar novamente. O botão **Parar** mantém o serviço parado durante essa abertura, inclusive ao voltar de outro aplicativo. Aguarde status `ready`, toque em **Testar foto**. Depois, bloqueie a tela normalmente. O serviço deve continuar ativo, com notificação persistente e conexões à API pela rede local.
 
 ## API (mesmos endpoints da versão anterior)
 
@@ -167,7 +167,7 @@ flutter build apk --debug
 adb install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-Inicie o serviço na tela e deixe o cron rodar. Enquanto a API responde:
+Abra o app para iniciar o serviço automaticamente e deixe o cron rodar. Enquanto a API responde:
 
 ```bash
 curl -fsS --connect-timeout 3 --max-time 30 \

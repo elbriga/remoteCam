@@ -36,6 +36,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   String _ip = 'verificando...';
   bool _working = false;
   Timer? _poll;
+  bool _autoStartPending = true;
 
   bool get _running => _info['running'] == true;
   bool get _batteryIgnored => _info['batteryOptimizationIgnored'] == true;
@@ -46,12 +47,29 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _refresh();
+    // Aguarda a primeira tela visivel antes de iniciar o FGS de camera.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _autoStart());
     _poll = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refresh();
+    if (state == AppLifecycleState.resumed) {
+      _refresh();
+      _autoStart();
+    }
+  }
+
+  void _autoStart() {
+    if (!mounted ||
+        !_autoStartPending ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    // Uma tentativa por abertura: voltar de uma permissao ou tocar em Parar
+    // nao deve disparar outra partida automatica.
+    _autoStartPending = false;
+    if (!_running) _do('start');
   }
 
   Future<void> _refresh() async {
@@ -84,7 +102,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     try {
       await channel.invokeMethod(method);
       await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (!mounted) return;
       await _refresh();
+      if (!mounted) return;
       // Na primeira partida, abre o pedido para tirar o app da otimizacao
       // de bateria; sem isso o Doze pode suspender o servico com a tela apagada.
       if (method == 'start' && !_batteryIgnored) {
