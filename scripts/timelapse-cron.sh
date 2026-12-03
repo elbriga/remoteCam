@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+# RemoteCam (Flutter + CameraX) - fotos a cada 2 min (22h-15h58) e avulsas (17h-21h)
+# Cada JPEG e capturado direto pela API HTTP do app instalado no celular
+# e salvo na pasta diaria no Raspberry Pi.
+#
+# Add no crontab -e
+# */2 * * * * /usr/local/bin/timelapse-cron.sh cron >> /var/log/remotecam-cron.log 2>&1
+set -Eeuo pipefail
+
+# O cron pode fornecer um PATH sem os diretorios administrativos (runuser).
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# ===== CONFIGURACAO =====
+# IP exibido no app RemoteCam (a API HTTP nao exige chave).
+REMOTECAM_URL="http://10.0.0.50:8080"
+BACKUP="/srv/backup/remotecam"
+BACKUP_USER="fotos"
+BACKUP_HOST="pc"
+BACKUP_PASTA="/home/gabriel/fotos/"
+ESTADO="/var/lib/remotecam"
+# =========================
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+erro() { log "ERRO: $*" >&2; return 1; }
+
+interromper_cron_anterior() {
+    local pid inicio atual sid cmd
+
+    [[ -r "$ESTADO/cron.pid" ]] || return 1
+    read -r pid inicio < "$ESTADO/cron.pid" || return 1
+
+    [[ "$pid" =~ ^[0-9]+$ &&
+       "$inicio" =~ ^[0-9]+$ &&
+       -r "/proc/$pid/stat" ]] || return 1
+
+    atual="$(awk '{print $22}' "/proc/$pid/stat")"
+    sid="$(ps -o sid= -p "$pid" | tr -d '[:space:]')"
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
+
+    # Confere a identidade para nao matar outro processo
+    [[ "$atual" == "$inicio" &&
+       "$sid" == "$pid" &&
+       "$cmd" == *"$(basename "$0")"* &&
+       "$cmd" == *" cron"* ]] || return 1
+
+    log "ENCERRANDO_CRON_ANTERIOR pid=$pid"
+
+    # Encerra toda a sessao anterior, inclusive curls filhos
+    kill -TERM -- "-$pid" || return 1
+
+    if flock -w 4 9; then
+        return 0
+    fi
+
+    # Se necessario, forca o encerramento da mesma sessao
+    if [[ -r "/proc/$pid/stat" &&
+          "$(awk '{print $22}' "/proc/$pid/stat")" == "$inicio" ]]; then
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+
+    flock -w 5 9
+}
+
+finalizar() {
+    local rc=$?
+    local pid inicio
+
+    if [[ "${MODO:-}" == cron ]]; then
+        log "CRON_FINALIZADO pid=$$ rc=$rc duracao=$((SECONDS - ${CRON_SEGUNDOS_INICIO:-SECONDS}))s"
+    fi
+
+    [[ -z "${TMP:-}" ]] || rm -rf -- "$TMP"
+
+    # Remove o registro somente se esta execucao for a proprietaria
+    if [[ "${MODO:-}" == cron && -f "$ESTADO/cron.pid" ]]; then
+        read -r pid inicio < "$ESTADO/cron.pid" || true
+
+        if [[ "${pid:-}" == "$$" &&
+              "${inicio:-}" == "${CRON_START:-}" ]]; then
+            rm -f "$ESTADO/cron.pid"
+        fi
+    fi
+}
+
+preparar() {
+    local dep
+    MODO="${1:-}"
+
+    for dep in curl jq jpeginfo flock stat date sort mktemp ps setsid rsync ssh ping; do
+        command -v "$dep" >/dev/null || {
+            erro "Dependencia ausente: $dep"
+            return 1
+        }
+    done
+
+    mkdir -p "$ESTADO" "$BACKUP"
+    chmod 700 "$ESTADO"
+
+    exec 9>"$ESTADO/execucao.lock"
+
+    # Serializa a inicializacao de dois crons concorrentes
+    if [[ "$MODO" == cron ]]; then
+        exec 8>"$ESTADO/cron-start.lock"
+        flock -x 8
+    fi
+
+    if ! flock -n 9; then
+        if [[ "$MODO" != cron ]] ||
+           ! interromper_cron_anterior; then
+
+            log "ROTINA_OCUPADA: execucao manual ou cron nao interrompido"
+            return 1
+        fi
+    fi
+
+    if [[ "$MODO" == cron ]]; then
+        CRON_START="$(awk '{print $22}' "/proc/$$/stat")"
+        CRON_SEGUNDOS_INICIO=$SECONDS
+
+        printf '%s %s\n' "$$" "$CRON_START" \
+            > "$ESTADO/cron.pid"
+
+        flock -u 8
+        exec 8>&-
+    fi
+
+    TMP="$(mktemp -d "$ESTADO/tmp.XXXXXXXX")"
+
+    trap finalizar EXIT
+    trap 'log "EXECUCAO_INTERROMPIDA pid=$$ sinal=TERM"; exit 143' TERM
+    trap 'log "EXECUCAO_INTERROMPIDA pid=$$ sinal=INT"; exit 130' INT
+}
+
+verificar_backup() {
+    [[ -d "$BACKUP" && -w "$BACKUP" ]] || {
+        erro "Diretorio de backup ausente ou sem permissao de escrita: $BACKUP"
+        return 1
+    }
+}
+
+sincronizar_pc() {
+    BACKUP_PC_OK=0
+    verificar_backup || return 1
+
+    if ! ping -n -c 1 -W 2 -w 3 "$BACKUP_HOST" >/dev/null 2>&1; then
+        log "BACKUP_PC_ADIADO: $BACKUP_HOST sem resposta ao ping; continuando com backup local"
+        return 0
+    fi
+
+    local -a executar=()
+    if [[ "$(id -un)" != "$BACKUP_USER" ]]; then
+        [[ "$EUID" == 0 ]] || {
+            erro "Execute como root ou $BACKUP_USER para sincronizar com o PC"
+            return 1
+        }
+        executar=(runuser -u "$BACKUP_USER" --)
+    fi
+
+    # A barra final copia o conteudo para o HOME remoto, sem apagar no PC.
+    # Ignora temporarios ocultos (inclui .part das capturas em andamento).
+    if "${executar[@]}" rsync -rav "${@}" --exclude='.*' \
+        -e 'ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3' \
+        -- "$BACKUP/" "$BACKUP_HOST:$BACKUP_PASTA"; then
+        BACKUP_PC_OK=1
+        log 'BACKUP_PC_OK'
+    else
+        log 'BACKUP_PC_FALHOU: fotos locais preservadas; envio pendente para proxima execucao'
+        return 0
+    fi
+}
+
+remover_fotos_antigas() {
+    local ontem pasta data
+    verificar_backup || return 1
+    ontem="$(date -d yesterday +%F)" || return 1
+
+    for pasta in "$BACKUP"/*; do
+        [[ -d "$pasta" && ! -L "$pasta" ]] || continue
+        data="${pasta##*/}"
+        [[ "$data" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ &&
+           "$data" < "$ontem" ]] || continue
+
+        # A retencao depende apenas do nome da pasta diaria.
+        rm -rf -- "$pasta" || return 1
+        log "FOTOS_ANTIGAS_REMOVIDAS data=$data"
+    done
+}
+
+verificar_conexao() {
+    local tentativa http status
+
+    for tentativa in 1 2 3; do
+        http="$(curl --noproxy '*' -sS --connect-timeout 3 --max-time 7 \
+            -o "$TMP/health.json" -w '%{http_code}' \
+            "$REMOTECAM_URL/health" 2>/dev/null)" || http=000
+
+        if [[ "$http" == 200 ]] &&
+            jq -e '.ready == true' "$TMP/health.json" >/dev/null 2>&1; then
+
+            status="$(jq -r '.status' "$TMP/health.json" 2>/dev/null || echo ready)"
+            log "REMOTECAM_ONLINE status=$status url=$REMOTECAM_URL"
+            return 0
+        fi
+
+        if [[ "$http" == 200 ]]; then
+            log "REMOTECAM_OCUPADA_OU_INICIANDO http=$http tentativa=$tentativa/3"
+        else
+            log "REMOTECAM_SEM_RESPOSTA http=$http tentativa=$tentativa/3"
+        fi
+
+        if (( tentativa < 3 )); then
+            sleep 2
+        fi
+    done
+
+    if [[ -x /usr/local/bin/mensagemTelegram.sh ]]; then
+        /usr/local/bin/mensagemTelegram.sh \
+            "ALERTA: RemoteCam offline em ${HOSTNAME:-raspberrypi}, url=$REMOTECAM_URL apos 3 tentativas ($(date '+%F %T'))" \
+            || true
+    fi
+
+    erro "REMOTECAM_OFFLINE url=$REMOTECAM_URL apos 3 tentativas"
+}
+
+jpeg_valido() {
+    local arquivo="$1"
+
+    [[ -s "$arquivo" ]] || return 1
+
+    # Verifica se o JPEG pode ser decodificado
+    jpeginfo -c "$arquivo" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+ciclo_da_foto() {
+    local data="${1:0:8}"
+    printf '%s-%s-%s\n' \
+        "${data:0:4}" "${data:4:2}" "${data:6:2}"
+}
+
+# Captura um JPEG pela API do app e publica o arquivo somente apos validar.
+capturar_foto() {
+    local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes
+
+    instante="$(date '+%Y%m%d_%H%M%S')"
+    ciclo="$(ciclo_da_foto "$instante")"
+    destino="$BACKUP/$ciclo/${instante}_${tipo}_remotecam.jpg"
+    mkdir -p "$(dirname "$destino")" || return 1
+
+    if [[ -e "$destino" ]]; then
+        log "FOTO_JA_EXISTE destino=$destino"
+        return 0
+    fi
+
+    for tentativa in 1 2; do
+        part="$BACKUP/$ciclo/.${instante}_${tipo}.jpg.part"
+        rm -f -- "$part"
+        rc=0
+
+        http="$(curl --noproxy '*' -sS --connect-timeout 5 --max-time 50 \
+            -w '%{http_code}' \
+            "$REMOTECAM_URL/photo.jpg" -o "$part")" || rc=$?
+
+        bytes=0
+        [[ ! -f "$part" ]] || bytes="$(stat -c %s "$part")"
+
+        log "CAPTURA_RESPOSTA tipo=$tipo slot=$slot tentativa=$tentativa http=$http curl_rc=$rc bytes=$bytes"
+
+        # Mesmo com timeout, aceita o JPEG se estiver integro
+        if [[ "$http" == 200 ]] && jpeg_valido "$part"; then
+            mv -f -- "$part" "$destino"
+            log "FOTO_SALVA tipo=$tipo slot=$slot destino=$destino bytes=$bytes"
+            return 0
+        fi
+
+        if (( tentativa < 2 )); then
+            sleep 1
+        fi
+    done
+
+    erro "CAPTURA_INVALIDA tipo=$tipo slot=$slot; preservado ${part:-$BACKUP/$ciclo/.part}"
+}
+
+# ===== AGENDAMENTO =====
+
+rotina() {
+    local hora minuto tipo slot marcador
+    hora="$(date +%H)"
+    minuto="$(date +%M)"
+
+    verificar_conexao || return 1
+
+    # Capturas normais: 22h ate 15h58, a cada 2 minutos
+    if (( 10#$hora >= 22 || 10#$hora < 16 )); then
+        if (( 10#$minuto % 2 == 0 )); then
+            tipo=TL
+            slot="$(date '+%Y%m%d_%H%M')"
+
+            capturar_foto "$tipo" "$slot" ||
+                log "AVISO: falha na captura do slot $slot"
+        fi
+
+    # Capturas avulsas: 17h, 18h, 19h, 20h e 21h
+    elif (( 10#$hora >= 17 && 10#$hora <= 21 &&
+            10#$minuto == 0 )); then
+
+        tipo=AVULSA
+        slot="$(date '+%Y%m%d_%H%M')"
+
+        capturar_foto "$tipo" "$slot" ||
+            log "AVISO: falha na captura avulsa do slot $slot"
+    fi
+
+    # Envia as fotos locais para o PC em toda execucao.
+    # A funcao nao falha por PC offline; apenas registra a pendencia.
+    sincronizar_pc || return 1
+
+    # Limpeza diaria: primeira execucao entre 00h e 00h59.
+    # O app nao armazena fotos no celular; por isso nao ha cartao para limpar.
+    if [[ "$hora" == 00 ]]; then
+        marcador="$ESTADO/limpeza_$(date +%F).ok"
+
+        if [[ ! -e "$marcador" ]]; then
+            # Confirma o backup no PC antes de remover as pastas locais antigas.
+            sincronizar_pc --info=progress2 --timeout=120 || return 1
+
+            if [[ "$BACKUP_PC_OK" != 1 ]]; then
+                log 'LIMPEZA_DIARIA_ADIADA: backup no PC pendente; pastas locais preservadas'
+                return 0
+            fi
+
+            remover_fotos_antigas || return 1
+
+            # Marca a limpeza concluida para nao repetir no mesmo dia
+            : > "$marcador"
+
+            log "LIMPEZA_DIARIA_OK: fotos antigas removidas; backup no PC confirmado"
+        fi
+    fi
+}
+
+uso() {
+    echo "Uso: $0 [cron|status|foto [tipo]|sincronizar|remover-fotos-antigas]"
+}
+
+main() {
+    preparar "${1:-}" || return 1
+
+    case "${1:-}" in
+        cron)
+            rotina
+            ;;
+        status)
+            verificar_conexao
+            ;;
+        foto)
+            verificar_conexao || return 1
+            capturar_foto "${2:-MANUAL}" \
+                "manual_$(date '+%Y%m%d_%H%M%S')" || return 1
+            sincronizar_pc || return 1
+            ;;
+        sincronizar)
+            sincronizar_pc
+            ;;
+        remover-fotos-antigas)
+            log 'REMOCAO: sincronizando com o PC antes de remover as pastas antigas'
+            sincronizar_pc --info=progress2 --timeout=120 || return 1
+            if [[ "$BACKUP_PC_OK" != 1 ]]; then
+                erro 'REMOCAO_CANCELADA: backup no PC pendente; pastas locais preservadas'
+                return 1
+            fi
+            remover_fotos_antigas
+            ;;
+        *)
+            uso
+            return 2
+            ;;
+    esac
+}
+
+# Cada cron roda em uma sessao isolada, permitindo encerrar
+# o script anterior e todos os seus subprocessos.
+if [[ "${1:-}" == cron &&
+      "${REMOTECAM_CRON_WORKER:-0}" != 1 ]]; then
+    exec env REMOTECAM_CRON_WORKER=1 setsid -w bash "$0" "$@"
+fi
+
+main "$@"
