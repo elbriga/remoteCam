@@ -33,6 +33,8 @@ internal class CameraHttpServer(
     )
     @Volatile private var running = false
 
+    val isAlive: Boolean get() = running
+
     fun start() {
         val server = ServerSocket().apply {
             reuseAddress = true

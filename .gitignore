@@ -1,0 +1,7 @@
+build/
+.dart_tool/
+gradle-wrapper.jar
+.gradle
+gradlew
+local.properties
+GeneratedPluginRegistrant.java

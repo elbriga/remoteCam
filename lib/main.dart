@@ -38,6 +38,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   Timer? _poll;
 
   bool get _running => _info['running'] == true;
+  bool get _batteryIgnored => _info['batteryOptimizationIgnored'] == true;
   String get _baseUrl => 'http://127.0.0.1:${_info['port'] ?? 8080}';
 
   @override
@@ -83,6 +84,28 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     try {
       await channel.invokeMethod(method);
       await Future<void>.delayed(const Duration(milliseconds: 450));
+      await _refresh();
+      // Na primeira partida, abre o pedido para tirar o app da otimizacao
+      // de bateria; sem isso o Doze pode suspender o servico com a tela apagada.
+      if (method == 'start' && !_batteryIgnored) {
+        await channel.invokeMethod('requestIgnoreBatteryOptimizations');
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _requestBattery() async {
+    if (_working) return;
+    setState(() {
+      _working = true;
+      _error = null;
+    });
+    try {
+      await channel.invokeMethod('requestIgnoreBatteryOptimizations');
+      await Future<void>.delayed(const Duration(milliseconds: 800));
       await _refresh();
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
@@ -179,6 +202,31 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
                           icon: const Icon(Icons.camera_alt),
                           label: const Text('Testar foto')),
                     ]),
+                    const SizedBox(height: 12),
+                    if (_batteryIgnored)
+                      const Row(children: [
+                        Icon(Icons.battery_full, color: Colors.greenAccent),
+                        SizedBox(width: 8),
+                        Expanded(
+                            child: Text(
+                                'Otimização de bateria desativada — operação contínua liberada.')),
+                      ])
+                    else ...[
+                      const Row(children: [
+                        Icon(Icons.battery_alert, color: Colors.orangeAccent),
+                        SizedBox(width: 8),
+                        Expanded(
+                            child: Text(
+                                'Otimização de bateria ATIVA — pode suspender o serviço com a tela apagada.',
+                                style: TextStyle(color: Colors.orangeAccent))),
+                      ]),
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        onPressed: _working ? null : _requestBattery,
+                        icon: const Icon(Icons.battery_charging_full),
+                        label: const Text('Desativar otimização de bateria'),
+                      ),
+                    ],
                   ]),
             ),
           ),
@@ -209,12 +257,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
           const Text(
               'A tela pode apagar depois de iniciar o serviço. '
               'O Android mantém uma notificação de câmera em uso. '
-              'Desative restrições de bateria para este app e deixe o celular no Wi-Fi.',
+              'Deixe o celular no Wi-Fi e, de preferência, ligado na energia.',
               style: TextStyle(color: Colors.white70)),
           const SizedBox(height: 14),
           const Text(
-              'Não encerre à força o aplicativo nas configurações. '
-              'Depois de reiniciar o celular, abra o app e inicie novamente.',
+              'Não encerre à força o aplicativo nas configurações (Force stop). '
+              'Se o Android matar o processo por falta de memória, ele recria o serviço sozinho. '
+              'Após reiniciar o celular, o serviço volta automaticamente no Android 14 ou anterior; '
+              'no Android 15+ é preciso abrir o app uma vez.',
               style: TextStyle(color: Colors.white54)),
         ],
       ),

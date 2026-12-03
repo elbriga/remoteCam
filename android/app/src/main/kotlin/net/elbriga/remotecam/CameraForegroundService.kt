@@ -14,6 +14,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -42,6 +44,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         const val PORT = 8080
         private const val CHANNEL_ID = "remotecam_camera"
         private const val NOTIFICATION_ID = 422
+        private const val WATCHDOG_MS = 10_000L
         @Volatile private var instance: CameraForegroundService? = null
 
         fun status(): Map<String, Any?> {
@@ -71,7 +74,9 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
     private var server: CameraHttpServer? = null
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var initializationStarted = false
+    @Volatile private var cameraInitializing = false
+    @Volatile private var serverStartFailed = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -84,26 +89,33 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
             } else {
                 startForeground(NOTIFICATION_ID, notification())
             }
-            acquireLocks()
-            server = CameraHttpServer(this, PORT).also { it.start() }
         } catch (error: Exception) {
             state = "error"
             lastError = "Inicializacao: ${error.message}"
             stopSelf()
+            return
         }
+        ensureLocks()
+        try {
+            server = CameraHttpServer(this, PORT).also { it.start() }
+        } catch (error: Exception) {
+            serverStartFailed = true
+            lastError = "HTTP: ${error.message}"
+        }
+        mainHandler.postDelayed(watchdog, WATCHDOG_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        if (!initializationStarted && state != "error") {
-            initializationStarted = true
-            initializeCamera()
-        }
-        // Sem auto-reinicio silencioso: iniciar exige uma Activity visivel.
-        return Service.START_NOT_STICKY
+        initializeCamera()
+        // START_STICKY: se o Android matar o processo por pressao de memoria,
+        // o proprio sistema recria o servico (nao e um start em background).
+        return Service.START_STICKY
     }
 
     private fun initializeCamera() {
+        if (cameraInitializing || (state == "ready" && camera != null)) return
+        cameraInitializing = true
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             try {
@@ -125,6 +137,8 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
             } catch (error: Exception) {
                 state = "error"
                 lastError = "CameraX: ${error.message}"
+            } finally {
+                cameraInitializing = false
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -152,17 +166,53 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
     }
 
     @Suppress("DEPRECATION")
-    private fun acquireLocks() {
+    private fun ensureLocks() {
         // Mantem CPU e Wi-Fi ativos enquanto aguarda as chamadas HTTP.
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        cpuLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteCam:HTTP").apply {
-            setReferenceCounted(false)
-            acquire()
+        try {
+            if (cpuLock == null || cpuLock?.isHeld == false) {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                cpuLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteCam:HTTP").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) { }
+        try {
+            if (wifiLock == null || wifiLock?.isHeld == false) {
+                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RemoteCam:WiFi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) { }
+    }
+
+    private fun restartServer() {
+        try {
+            server?.stop()
+            server = CameraHttpServer(this, PORT).also { it.start() }
+            serverStartFailed = false
+        } catch (error: Exception) {
+            serverStartFailed = true
+            lastError = "HTTP: ${error.message}"
         }
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RemoteCam:WiFi").apply {
-            setReferenceCounted(false)
-            acquire()
+    }
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            val alive = instance === this@CameraForegroundService
+            if (alive) {
+                ensureLocks()
+                if (!cameraInitializing && (state == "error" || camera == null)) {
+                    state = "starting"
+                    initializeCamera()
+                }
+                if (server == null || serverStartFailed || server?.isAlive == false) {
+                    restartServer()
+                }
+            }
+            if (alive) mainHandler.postDelayed(this, WATCHDOG_MS)
         }
     }
 
@@ -175,6 +225,7 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         .put("error", lastError ?: JSONObject.NULL)
         .put("cpuWakeLock", cpuLock?.isHeld == true)
         .put("wifiLock", wifiLock?.isHeld == true)
+        .put("batteryOptimizationIgnored", isIgnoringBatteryOptimizations())
 
     override fun settings(): JSONObject {
         val c = camera ?: throw ApiException(503, "camera not ready")
@@ -334,7 +385,12 @@ internal class CameraForegroundService : LifecycleService(), CameraApi {
         }
     }
 
+    private fun isIgnoringBatteryOptimizations(): Boolean =
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .isIgnoringBatteryOptimizations(packageName)
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(watchdog)
         instance = null
         state = "stopped"
         server?.stop()

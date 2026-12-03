@@ -3,7 +3,10 @@ package net.elbriga.remotecam
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -25,6 +28,8 @@ class MainActivity : FlutterActivity() {
                         stopService(Intent(this, CameraForegroundService::class.java))
                         result.success(true)
                     }
+                    "batteryOptimization" -> result.success(isIgnoringBatteryOptimizations())
+                    "requestIgnoreBatteryOptimizations" -> requestIgnoreBatteryOptimizations(result)
                     else -> result.notImplemented()
                 }
             }
@@ -34,7 +39,26 @@ class MainActivity : FlutterActivity() {
         val data = CameraForegroundService.status().toMutableMap()
         data["port"] = CameraForegroundService.PORT
         data["androidVersion"] = Build.VERSION.SDK_INT
+        data["batteryOptimizationIgnored"] = isIgnoringBatteryOptimizations()
         return data
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        return powerManager.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestIgnoreBatteryOptimizations(result: MethodChannel.Result) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            result.success(true)
+        } catch (error: Exception) {
+            result.error("BATTERY_ERROR", error.message ?: error.javaClass.simpleName, null)
+        }
     }
 
     private fun startRequested(result: MethodChannel.Result) {

@@ -88,7 +88,7 @@ A resolução é selecionada automaticamente pelo CameraX no modo de qualidade m
 3. No Raspberry Pi, execute `./scripts/test_api.sh "$HOST"`.
 4. Desligue a tela com o botão físico e execute o mesmo teste imediatamente, após 5 minutos e após 1 hora.
 5. Verifique fotos reais com `identify foto.jpg` ou `file foto.jpg`. Examine data/hora e consistência da exposição/foco.
-6. Experimente retirar e voltar o Wi-Fi; confirme que a API volta a responder. Reinicie o Android e confirme que **precisa iniciar o serviço novamente**.
+6. Experimente retirar e voltar o Wi-Fi; confirme que a API volta a responder. Reinicie o Android e confirme o comportamento: no Android 14 ou anterior o serviço volta sozinho; no Android 15+ é preciso abrir o app uma vez.
 
 ### Teste cron no Pi
 
@@ -118,9 +118,13 @@ criar-projeto.sh                                  Gera scaffolding Flutter Andro
 
 ## Limitações e segurança
 
-- O serviço **precisa ser iniciado pelo usuário enquanto o app está visível**. Restrições do Android 14+ impedem simplesmente recriar serviços `camera` a partir do background ou de um evento de boot.
+- O serviço **precisa ser iniciado pelo usuário enquanto o app está visível** (restrição do Android 14+ para serviços `camera`). Depois disso ele é resiliente:
+  - `START_STICKY`: se o Android matar o processo por falta de memória, o sistema recria o serviço sozinho.
+  - Um watchdog interno (a cada 10 s) religa a câmera, o servidor HTTP e os WakeLocks se algum deles falhar.
+  - Otimização de bateria: o app pede para ser colocado em "Sem restrições" (evita que o Doze suspenda CPU/Wi-Fi com a tela apagada).
+  - Reinício do aparelho: um `BOOT_COMPLETED` receiver religa o serviço no Android 14 ou anterior. A partir do Android 15 (targetSdk 35+) o sistema proíbe iniciar FGS do tipo `camera` no boot, então nesse caso é preciso abrir o app uma vez após cada reboot.
 - Tela desligada ≠ garantia de operação ininterrupta. Alguns firmwares encerram serviços mesmo com Foreground Service / WakeLock; também podem existir restrições de Doze, privacidade da câmera, temperatura e Wi-Fi. Refaça testes no modelo comprado.
-- Um **Force stop** encerra o serviço. Se o processo morrer ou o celular reiniciar, abra o app e pressione **Iniciar serviço**.
+- Um **Force stop** (encerrar à força nas configurações) mata tudo e só um toque no app religa. Fora isso, se o processo for morto pelo sistema, o serviço volta sozinho.
 - Os locks mantêm CPU e rádio Wi-Fi ativos; implicam consumo/temperatura maiores. Não deixe celular com bateria degradada em estufa quente/úmida sem controle térmico.
 - Sem TLS e sem autenticação: tráfego HTTP é legível na LAN; NÃO faça port-forward, nem publique via Cloudflare Tunnel sem autenticação e TLS adicionais.
 - A API é intencionalmente simples para `curl`. Cada conexão é encerrada após a resposta; HTTP keepalive, chunked requests e TLS não estão implementados.
