@@ -238,9 +238,24 @@ ciclo_da_foto() {
         "${data:0:4}" "${data:4:2}" "${data:6:2}"
 }
 
+luz_auxiliar() {
+    local comando="${1:-}"
+    [[ "$comando" == "ON" || "$comando" == "OFF" ]] || return 2
+
+    [[ -f /etc/etomada-server.conf ]] || return 0
+    source /etc/etomada-server.conf
+
+    [[ -n "${LUZ_AUXILIAR_ID:-}" ]] || return 0
+
+    /usr/local/bin/serverAPI.sh resources/${LUZ_AUXILIAR_ID}/commands \
+            POST "{\"command\":\"$comando\"}" &> /dev/null
+
+    log "Luz auxiliar: ${comando}"
+}
+
 # Captura um JPEG pela API do app e publica o arquivo somente apos validar.
 capturar_foto() {
-    local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes
+    local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes ret
 
     instante="$(date '+%Y%m%d_%H%M%S')"
     ciclo="$(ciclo_da_foto "$instante")"
@@ -251,6 +266,11 @@ capturar_foto() {
         log "FOTO_JA_EXISTE destino=$destino"
         return 0
     fi
+
+    [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
+        luz_auxiliar ON
+        sleep 1
+    }
 
     for tentativa in 1 2; do
         part="$BACKUP/$ciclo/.${instante}_${tipo}.jpg.part"
@@ -270,7 +290,8 @@ capturar_foto() {
         if [[ "$http" == 200 ]] && jpeg_valido "$part"; then
             mv -f -- "$part" "$destino"
             log "FOTO_SALVA tipo=$tipo slot=$slot destino=$destino bytes=$bytes"
-            return 0
+            ret=ok
+            break
         fi
 
         if (( tentativa < 2 )); then
@@ -278,7 +299,12 @@ capturar_foto() {
         fi
     done
 
-    erro "CAPTURA_INVALIDA tipo=$tipo slot=$slot; preservado ${part:-$BACKUP/$ciclo/.part}"
+    [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
+        luz_auxiliar OFF
+        sleep 1
+    }
+
+    [[ "$ret" != "ok" ]] && erro "CAPTURA_INVALIDA tipo=$tipo slot=$slot; preservado ${part:-$BACKUP/$ciclo/.part}"
 }
 
 # ===== AGENDAMENTO =====
