@@ -12,7 +12,7 @@ export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 
 # ===== CONFIGURACAO =====
 # IP exibido no app RemoteCam (a API HTTP nao exige chave).
-REMOTECAM_URL="http://10.0.0.50:8080"
+REMOTECAM_URL="http://10.0.1.23:8080"
 BACKUP="/srv/backup/remotecam"
 BACKUP_USER="fotos"
 BACKUP_HOST="pc"
