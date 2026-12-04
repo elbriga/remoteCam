@@ -117,7 +117,66 @@ em andamento. `ready=true` significa câmera inicializada e pode coexistir com
 `busy=true`. Se uma captura atingir o timeout e o CameraX não entregar o callback,
 o app mantém `busy=true`; procure `capture_start`, `capture_timeout`,
 `capture_saved` e `capture_error` no diário para investigar. Nesse caso, pode
-ser necessário parar e iniciar o serviço pelo app.
+ser necessário reiniciar o app; o cron agora tenta essa recuperação pelo ADB.
+
+### Recuperação automática pelo ADB no cron
+
+O cron tenta reiniciar o RemoteCam quando `/health` continua sem resposta,
+inválido, sem `ready=true` ou com `busy=true` após três consultas. Também tenta
+recuperar após a primeira captura com erro HTTP, falha de transporte ou JPEG
+inválido, antes da segunda tentativa. Um JPEG íntegro com HTTP 200 continua
+sendo aceito mesmo se o curl terminar com erro. Falhas locais de gravação e
+backup não disparam recuperação do app.
+
+A sequência é: verificar ADB, salvar logcat e diário, executar
+`am force-stop net.elbriga.remotecam`, executar
+`am start -W -n net.elbriga.remotecam/.MainActivity`, consultar `/health` até
+três vezes e continuar a captura se a API estiver pronta. Requer o APK que
+inicia o serviço automaticamente ao abrir. O início pelo ADB depende de o
+Android permitir abrir a Activity e das permissões já concedidas; a confirmação
+é a resposta da API, não apenas o retorno do comando ADB.
+
+No Pi, instale `adb` e `timeout` (pacote `coreutils`) e faça o pareamento **com o
+mesmo usuário que executa o cron**. Um pareamento feito como outro usuário não
+é suficiente. Verifique `adb devices` nesse usuário. Se houver mais de um
+aparelho, configure explicitamente o serial correto. Exemplo no crontab:
+
+```cron
+# Porta de CONEXÃO mostrada em Depuração sem fio, não 8080 nem a de pareamento.
+REMOTECAM_ADB_SERIAL=10.0.1.23:45678
+*/2 * * * * /usr/local/bin/timelapse-cron.sh cron >> /var/log/remotecam-cron.log 2>&1
+```
+
+O serial também pode ser editado na configuração do script ou passado como
+variável de ambiente. Sem serial, o ADB precisa ter exatamente um dispositivo
+conectado; o script não escolhe o primeiro entre vários. Com `IP:PORTA`, tenta
+`adb connect` antes da recuperação. A porta de depuração pode mudar: atualize
+a configuração se isso acontecer. Se o ADB estiver offline ou sem autorização,
+o script registra `ADB_NAO_CONECTADO` e não consegue reiniciar o app.
+
+Há limite de **um reinício por execução** e intervalo mínimo de **300 segundos**
+entre tentativas de reinício, persistido em `$ESTADO/adb-ultimo-reinicio`.
+O intervalo também vale se o comando de início falhar. Para desativar a
+recuperação, defina `REMOTECAM_ADB_RECUPERAR=0`. O modo `status` também usa
+recuperação, assim como `cron` e `foto`.
+
+A última coleta anterior ao reinício fica em `$ESTADO/diagnosticos-adb/`
+(logcat, `journal.tar` e motivo). Cada recuperação substitui essa coleta;
+a extração do diário requer APK debug e pode falhar sem impedir a recuperação.
+A resposta da primeira captura com erro é preservada em `.jpg.part.antes-adb`.
+Procure no log `ADB_REINICIO_INICIO`, `ADB_START`, `ADB_RECUPERACAO_OK`,
+`ADB_RECUPERACAO_FALHOU` e `ADB_RECUPERACAO_ADIADA`.
+
+Todos os comandos ADB têm timeout. Em falhas prolongadas, a combinação de
+consultas HTTP, recuperação, capturas e backup pode exceder dois minutos;
+a próxima execução mantém o comportamento existente de interromper o cron
+anterior. O cooldown persistido impede um novo reinício imediato nesse caso.
+
+Teste simulado, sem acessar o celular:
+
+```bash
+python3 scripts/test-cron-recovery.py
+```
 
 ## Estrutura
 

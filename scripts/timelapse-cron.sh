@@ -18,6 +18,12 @@ BACKUP_USER="fotos"
 BACKUP_HOST="pc"
 BACKUP_PASTA="/home/gabriel/fotos/"
 ESTADO="/var/lib/remotecam"
+# Mesmo usuario que fez adb pair no Pi. Vazio usa o unico dispositivo conectado.
+# Para reconectar automaticamente, informe IP:PORTA da depuracao (nao 8080).
+REMOTECAM_ADB_SERIAL=10.0.1.23:46693
+REMOTECAM_ADB_RECUPERAR="${REMOTECAM_ADB_RECUPERAR:-1}"
+REMOTECAM_ADB_COOLDOWN=300
+ADB_RECUPERACAO_USADA=0
 # =========================
 
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
@@ -186,22 +192,25 @@ remover_fotos_antigas() {
     done
 }
 
-verificar_conexao() {
-    local tentativa http status
+consultar_saude() {
+    local tentativa http status rc
+    local max_time="${1:-7}"
 
     for tentativa in 1 2 3; do
-        http="$(curl --noproxy '*' -sS --connect-timeout 3 --max-time 7 \
+        rc=0
+        http="$(curl --noproxy '*' -sS --connect-timeout 3 --max-time "$max_time" \
             -o "$TMP/health.json" -w '%{http_code}' \
-            "$REMOTECAM_URL/health" 2>/dev/null)" || http=000
+            "$REMOTECAM_URL/health" 2>"$TMP/health-curl.err")" || rc=$?
 
         if [[ "$http" == 200 ]] &&
-            jq -e '.ready == true' "$TMP/health.json" >/dev/null 2>&1; then
+            jq -e '.ready == true and .busy != true' "$TMP/health.json" >/dev/null 2>&1; then
 
             status="$(jq -r '.status' "$TMP/health.json" 2>/dev/null || echo ready)"
             log "REMOTECAM_ONLINE status=$status url=$REMOTECAM_URL"
             return 0
         fi
 
+        log "REMOTECAM_HEALTH_FALHOU http=$http curl_rc=$rc corpo=$(resumo_arquivo "$TMP/health.json") detalhe=$(resumo_arquivo "$TMP/health-curl.err")"
         if [[ "$http" == 200 ]]; then
             log "REMOTECAM_OCUPADA_OU_INICIANDO http=$http tentativa=$tentativa/3"
         else
@@ -213,13 +222,87 @@ verificar_conexao() {
         fi
     done
 
+    return 1
+}
+
+reiniciar_app_adb() {
+    local motivo="$1" agora ultimo=0 rc=0
+    local -a alvo=()
+    [[ "$REMOTECAM_ADB_RECUPERAR" == 1 ]] || return 1
+    if (( ADB_RECUPERACAO_USADA != 0 )); then
+        log 'ADB_RECUPERACAO_IGNORADA motivo=limite_de_uma_por_execucao'
+        return 1
+    fi
+    ADB_RECUPERACAO_USADA=1
+    if ! command -v adb >/dev/null || ! command -v timeout >/dev/null; then
+        log 'ADB_INDISPONIVEL: instale adb e timeout no Pi'
+        return 1
+    fi
+    agora="$(date +%s)"
+    if [[ -r "$ESTADO/adb-ultimo-reinicio" ]]; then
+        read -r ultimo < "$ESTADO/adb-ultimo-reinicio" || ultimo=0
+        [[ "$ultimo" =~ ^[0-9]+$ ]] || ultimo=0
+    fi
+    if (( agora - ultimo < REMOTECAM_ADB_COOLDOWN )); then
+        log "ADB_RECUPERACAO_ADIADA cooldown=${REMOTECAM_ADB_COOLDOWN}s"
+        return 1
+    fi
+    if [[ -n "$REMOTECAM_ADB_SERIAL" ]]; then
+        alvo=(-s "$REMOTECAM_ADB_SERIAL")
+        # A porta pode mudar ao reativar a depuracao sem fio.
+        if [[ "$REMOTECAM_ADB_SERIAL" =~ :[0-9]+$ ]]; then
+            timeout -k 1 5 adb connect "$REMOTECAM_ADB_SERIAL" >"$TMP/adb-connect.log" 2>&1 || true
+            log "ADB_CONEXAO detalhe=$(resumo_arquivo "$TMP/adb-connect.log")"
+        fi
+    fi
+    if ! timeout -k 1 5 adb "${alvo[@]}" get-state >"$TMP/adb-state.log" 2>&1 ||
+       ! grep -qx device "$TMP/adb-state.log"; then
+        log "ADB_NAO_CONECTADO detalhe=$(resumo_arquivo "$TMP/adb-state.log")"
+        return 1
+    fi
+
+    # Preserva evidencia antes de force-stop; substitui apenas a coleta anterior.
+    mkdir -p "$ESTADO/diagnosticos-adb" || return 1
+    printf '%s motivo=%s\n' "$(date -Iseconds)" "$motivo" >"$ESTADO/diagnosticos-adb/motivo.txt"
+    timeout -k 1 5 adb "${alvo[@]}" logcat -d -t 200 -v threadtime \
+        -s 'RemoteCam:*' 'AndroidRuntime:*' >"$ESTADO/diagnosticos-adb/logcat.txt" 2>&1 || true
+    timeout -k 1 5 adb "${alvo[@]}" exec-out run-as net.elbriga.remotecam \
+        tar -cf - files/diagnostics >"$ESTADO/diagnosticos-adb/journal.tar" \
+        2>"$ESTADO/diagnosticos-adb/journal-error.txt" || true
+
+    # Grava antes do stop: evita loop mesmo se o start falhar ou o cron for interrompido.
+    printf '%s\n' "$agora" >"$ESTADO/adb-ultimo-reinicio" || return 1
+    log "ADB_REINICIO_INICIO motivo=$motivo"
+    timeout -k 1 5 adb "${alvo[@]}" shell am force-stop net.elbriga.remotecam \
+        >"$TMP/adb-stop.log" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        log "ADB_STOP_FALHOU rc=$rc detalhe=$(resumo_arquivo "$TMP/adb-stop.log")"
+        return 1
+    fi
+    rc=0
+    timeout -k 1 8 adb "${alvo[@]}" shell am start -W -n net.elbriga.remotecam/.MainActivity \
+        >"$TMP/adb-start.log" 2>&1 || rc=$?
+    log "ADB_START rc=$rc detalhe=$(resumo_arquivo "$TMP/adb-start.log")"
+    # am start pode retornar zero mesmo com erro; a API e a confirmacao final.
+    if consultar_saude 3; then
+        log 'ADB_RECUPERACAO_OK'
+        return 0
+    fi
+    log 'ADB_RECUPERACAO_FALHOU: API nao ficou pronta apos reinicio'
+    return 1
+}
+
+verificar_conexao() {
+    consultar_saude && return 0
+    reiniciar_app_adb health_falhou && return 0
+
     if [[ -x /usr/local/bin/mensagemTelegram.sh ]]; then
         /usr/local/bin/mensagemTelegram.sh \
-            "ALERTA: RemoteCam offline em ${HOSTNAME:-raspberrypi}, url=$REMOTECAM_URL apos 3 tentativas ($(date '+%F %T'))" \
+            "ALERTA: RemoteCam offline em ${HOSTNAME:-raspberrypi}, url=$REMOTECAM_URL apos tentativas HTTP e recuperacao ADB ($(date '+%F %T'))" \
             || true
     fi
 
-    erro "REMOTECAM_OFFLINE url=$REMOTECAM_URL apos 3 tentativas"
+    erro "REMOTECAM_OFFLINE url=$REMOTECAM_URL apos tentativas HTTP e recuperacao ADB"
 }
 
 jpeg_valido() {
@@ -336,6 +419,11 @@ capturar_foto() {
         fi
 
         if (( tentativa < 2 )); then
+            # Preserva a resposta que motivou o reinicio antes de sobrescrever a .part.
+            if [[ -f "$part" ]]; then
+                cp -- "$part" "$part.antes-adb" || return 1
+            fi
+            reiniciar_app_adb "captura_http_${http}_curl_${rc}" || true
             sleep 1
         fi
     done
@@ -450,11 +538,14 @@ main() {
     esac
 }
 
-# Cada cron roda em uma sessao isolada, permitindo encerrar
-# o script anterior e todos os seus subprocessos.
-if [[ "${1:-}" == cron &&
-      "${REMOTECAM_CRON_WORKER:-0}" != 1 ]]; then
-    exec env REMOTECAM_CRON_WORKER=1 setsid -w bash "$0" "$@"
-fi
+# Permite carregar as funcoes em testes sem executar a rotina.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    # Cada cron roda em uma sessao isolada, permitindo encerrar
+    # o script anterior e todos os seus subprocessos.
+    if [[ "${1:-}" == cron &&
+          "${REMOTECAM_CRON_WORKER:-0}" != 1 ]]; then
+        exec env REMOTECAM_CRON_WORKER=1 setsid -w bash "$0" "$@"
+    fi
 
-main "$@"
+    main "$@"
+fi
