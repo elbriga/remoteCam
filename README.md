@@ -103,6 +103,22 @@ curl -fsS --connect-timeout 3 --max-time 50 \
 
 Esse é só o comando de captura. Faça a agenda e nomes de arquivos via cron/script do Pi, **não** no Android.
 
+O `scripts/timelapse-cron.sh` registra o corpo dos erros HTTP em
+`CAPTURA_API_ERRO`, os erros de transporte em `CAPTURA_CURL_ERRO` e a causa
+da rejeição de um JPEG em `CAPTURA_JPEG_INVALIDO`. Esses detalhes são limitados
+a 2048 bytes por mensagem e escapados para manter cada registro em uma linha.
+Após esgotar as tentativas, preserva a última resposta em `.jpg.part` (se
+recebida) e consulta `/health` e `/diagnostics`, salvando as respostas nos
+arquivos `.jpg.part.health` e `.jpg.part.diagnostics` ao lado dela. O health
+também aparece no log; a coleta é posterior à falha e pode refletir outro estado.
+
+`409` com `{"error":"camera busy"}` indica captura ou alteração de configuração
+em andamento. `ready=true` significa câmera inicializada e pode coexistir com
+`busy=true`. Se uma captura atingir o timeout e o CameraX não entregar o callback,
+o app mantém `busy=true`; procure `capture_start`, `capture_timeout`,
+`capture_saved` e `capture_error` no diário para investigar. Nesse caso, pode
+ser necessário parar e iniciar o serviço pelo app.
+
 ## Estrutura
 
 ```

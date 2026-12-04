@@ -232,6 +232,34 @@ jpeg_valido() {
     return 0
 }
 
+# Limita o tamanho e escapa quebras de linha/dados binarios para o log do cron.
+resumo_arquivo() {
+    if [[ -f "$1" ]]; then
+        head -c 2048 -- "$1" | jq -Rs .
+    else
+        printf '"arquivo ausente"\n'
+    fi
+}
+
+salvar_diagnostico_captura() {
+    local part="$1" rota arquivo http rc
+
+    for rota in health diagnostics; do
+        arquivo="$part.$rota"
+        rc=0
+        http="$(curl --noproxy '*' -sS --connect-timeout 3 --max-time 10 \
+            -o "$arquivo" -w '%{http_code}' \
+            "$REMOTECAM_URL/$rota" 2>"$TMP/diagnostico-curl.err")" || rc=$?
+        log "CAPTURA_DIAGNOSTICO rota=$rota http=$http curl_rc=$rc arquivo=$arquivo"
+        if [[ "$rota" == health ]]; then
+            log "CAPTURA_HEALTH corpo=$(resumo_arquivo "$arquivo")"
+        fi
+        if (( rc != 0 )); then
+            log "CAPTURA_DIAGNOSTICO_CURL_ERRO rota=$rota detalhe=$(resumo_arquivo "$TMP/diagnostico-curl.err")"
+        fi
+    done
+}
+
 ciclo_da_foto() {
     local data="${1:0:8}"
     printf '%s-%s-%s\n' \
@@ -279,7 +307,8 @@ capturar_foto() {
 
         http="$(curl --noproxy '*' -sS --connect-timeout 5 --max-time 50 \
             -w '%{http_code}' \
-            "$REMOTECAM_URL/photo.jpg" -o "$part")" || rc=$?
+            "$REMOTECAM_URL/photo.jpg" -o "$part" \
+            2>"$TMP/captura-curl.err")" || rc=$?
 
         bytes=0
         [[ ! -f "$part" ]] || bytes="$(stat -c %s "$part")"
@@ -294,6 +323,18 @@ capturar_foto() {
             break
         fi
 
+        if (( rc != 0 )); then
+            log "CAPTURA_CURL_ERRO tipo=$tipo slot=$slot tentativa=$tentativa detalhe=$(resumo_arquivo "$TMP/captura-curl.err")"
+        fi
+        if [[ "$http" != 200 ]]; then
+            log "CAPTURA_API_ERRO tipo=$tipo slot=$slot tentativa=$tentativa corpo=$(resumo_arquivo "$part")"
+        elif [[ ! -s "$part" ]]; then
+            log "CAPTURA_JPEG_INVALIDO tipo=$tipo slot=$slot tentativa=$tentativa motivo=arquivo_ausente_ou_vazio"
+        else
+            jpeginfo -c "$part" >"$TMP/jpeginfo.log" 2>&1 || true
+            log "CAPTURA_JPEG_INVALIDO tipo=$tipo slot=$slot tentativa=$tentativa detalhe=$(resumo_arquivo "$TMP/jpeginfo.log")"
+        fi
+
         if (( tentativa < 2 )); then
             sleep 1
         fi
@@ -304,7 +345,12 @@ capturar_foto() {
         sleep 1
     }
 
-    [[ "$ret" != "ok" ]] && erro "CAPTURA_INVALIDA tipo=$tipo slot=$slot; preservado ${part:-$BACKUP/$ciclo/.part}"
+    if [[ "$ret" != "ok" ]]; then
+        salvar_diagnostico_captura "$part"
+        erro "CAPTURA_INVALIDA tipo=$tipo slot=$slot; resposta preservada em $part (se recebida); diagnosticos em $part.health e $part.diagnostics"
+        return 1
+    fi
+    return 0
 }
 
 # ===== AGENDAMENTO =====
