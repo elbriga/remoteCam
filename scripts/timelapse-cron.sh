@@ -255,7 +255,7 @@ luz_auxiliar() {
 
 # Captura um JPEG pela API do app e publica o arquivo somente apos validar.
 capturar_foto() {
-    local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes ret
+    local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes ret="NO"
 
     instante="$(date '+%Y%m%d_%H%M%S')"
     ciclo="$(ciclo_da_foto "$instante")"
