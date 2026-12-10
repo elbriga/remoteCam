@@ -364,6 +364,30 @@ luz_auxiliar() {
     log "Luz auxiliar: ${comando}"
 }
 
+ventilador() {
+    local comando="${1:-}"
+    [[ "$comando" == "ON" || "$comando" == "OFF" ]] || return 2
+
+    [[ -f /etc/etomada-server.conf ]] || return 0
+    source /etc/etomada-server.conf
+
+    [[ -n "${VENTILADOR_ID:-}" ]] || return 0
+
+    # Invertido!
+    local ACAO=ON
+    [[ "$comando" == "ON" ]] && ACAO=OFF
+
+    /usr/local/bin/serverAPI.sh resources/${VENTILADOR_ID}/commands \
+            POST "{\"command\":\"$ACAO\"}" &> /dev/null
+
+    log "Ventilador: ${comando}"
+
+    [[ "$comando" == "OFF" ]] && {
+        log "Esperar parar!"
+        sleep 4
+    }
+}
+
 # Captura um JPEG pela API do app e publica o arquivo somente apos validar.
 capturar_foto() {
     local tipo="$1" slot="$2" instante ciclo destino part tentativa http rc bytes ret="NO"
@@ -379,6 +403,7 @@ capturar_foto() {
     fi
 
     [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
+        ventilador OFF
         luz_auxiliar ON
         sleep 1
     }
@@ -429,8 +454,9 @@ capturar_foto() {
     done
 
     [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
+        ventilador ON
         luz_auxiliar OFF
-        sleep 1
+        #sleep 1
     }
 
     if [[ "$ret" != "ok" ]]; then
