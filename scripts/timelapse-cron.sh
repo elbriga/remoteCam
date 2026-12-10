@@ -383,8 +383,8 @@ ventilador() {
     log "Ventilador: ${comando}"
 
     [[ "$comando" == "OFF" ]] && {
-        log "Esperar parar!"
-        sleep 4
+        log "Esperar 5s parar!"
+        sleep 5
     }
 }
 
