@@ -402,8 +402,9 @@ capturar_foto() {
         return 0
     fi
 
+    ventilador OFF
+
     [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
-        ventilador OFF
         luz_auxiliar ON
         sleep 1
     }
@@ -453,8 +454,9 @@ capturar_foto() {
         fi
     done
 
+    ventilador ON
+
     [[ "$tipo" == "AVULSA" || "$tipo" == "MANUAL" ]] && {
-        ventilador ON
         luz_auxiliar OFF
         #sleep 1
     }
