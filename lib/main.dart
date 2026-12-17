@@ -49,14 +49,23 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     _refresh();
     // Aguarda a primeira tela visivel antes de iniciar o FGS de camera.
     WidgetsBinding.instance.addPostFrameCallback((_) => _autoStart());
-    _poll = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
+    _updatePolling();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _updatePolling();
     if (state == AppLifecycleState.resumed) {
       _refresh();
       _autoStart();
+    }
+  }
+
+  void _updatePolling() {
+    _poll?.cancel();
+    _poll = null;
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      _poll = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
     }
   }
 
@@ -73,6 +82,10 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   }
 
   Future<void> _refresh() async {
+    if (!mounted ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
     try {
       final info = await channel.invokeMapMethod<String, dynamic>('info');
       final interfaces =
@@ -83,13 +96,19 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
           .map((addr) => addr.address)
           .toSet()
           .toList();
-      if (!mounted) return;
+      if (!mounted ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
       setState(() {
         _info = info ?? {};
         _ip = ips.isEmpty ? '(sem IP IPv4)' : ips.join(' / ');
       });
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        setState(() => _error = error.toString());
+      }
     }
   }
 
@@ -229,7 +248,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
                         SizedBox(width: 8),
                         Expanded(
                             child: Text(
-                                'Otimização de bateria desativada — operação contínua liberada.')),
+                                'Isenção de bateria do Android ativa. O fabricante ainda pode limitar o app em segundo plano.')),
                       ])
                     else ...[
                       const Row(children: [

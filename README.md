@@ -2,7 +2,7 @@
 
 Aplicativo Android para transformar um celular usado em uma câmera remota controlada por HTTP na rede local. Esta versão mantém **câmera, servidor HTTP e WakeLocks dentro de um Foreground Service Kotlin**, independente do ciclo de vida da tela Flutter.
 
-**Estado:** código-fonte completo para gerar o aplicativo; **não compilado nem testado em aparelho físico neste ambiente**.
+**Estado:** APK release compilado e captura HTTP validada com a tela apagada no Xiaomi M2101K7BNY (MIUI 14 / Android 13). Validação contínua de 24–72 h ainda pendente.
 
 ## Identidade do aplicativo
 
@@ -149,10 +149,34 @@ REMOTECAM_ADB_SERIAL=10.0.1.23:45678
 
 O serial também pode ser editado na configuração do script ou passado como
 variável de ambiente. Sem serial, o ADB precisa ter exatamente um dispositivo
-conectado; o script não escolhe o primeiro entre vários. Com `IP:PORTA`, tenta
-`adb connect` antes da recuperação. A porta de depuração pode mudar: atualize
-a configuração se isso acontecer. Se o ADB estiver offline ou sem autorização,
-o script registra `ADB_NAO_CONECTADO` e não consegue reiniciar o app.
+conectado; o script não escolhe o primeiro entre vários. Com `IPv4:PORTA`,
+salva o endereço completo da última conexão autorizada em `$ESTADO/adb-serial`
+(por padrão `/var/lib/remotecam/adb-serial`, permissão 600, substituição atômica).
+Em cada recuperação tenta, nesta ordem: o endereço salvo, o configurado,
+conexões existentes em `adb devices`, anúncios `_adb-tls-connect._tcp` de
+`adb mdns services` e busca TCP nas portas 30000–65535 do **mesmo IPv4**.
+Ignora cache e anúncios de outros IPs. Cada candidato precisa passar por
+`adb get-state` com resultado `device` antes de ser salvo ou usado para reiniciar.
+
+A busca TCP usa `python3` da biblioteca padrão, até 128 conexões simultâneas,
+timeout de 0,8 s por porta e limite total de 60 s para a busca; as validações
+ADB acrescentam até 10 s por candidato. Em redes lentas, algumas portas podem
+não ser encontradas dentro desse limite. Sem Python, as outras estratégias
+continuam disponíveis. A descoberta ocorre quando a recuperação precisa de
+ADB; uma API saudável não dispara busca de portas. O IP do aparelho ainda
+precisa permanecer correto na configuração.
+
+Para descobrir/conectar e atualizar o arquivo **sem reiniciar o aplicativo**:
+
+```bash
+./scripts/timelapse-cron.sh adb
+cat /var/lib/remotecam/adb-serial
+```
+
+Se a depuração estiver desligada ou sem autorização, o script registra
+`ADB_NAO_CONECTADO`, preserva o cache anterior e não consegue reiniciar o app.
+Não faz pareamento automático. Procure também `ADB_BUSCA_PORTAS` e
+`ADB_PORTA_SALVA` no log.
 
 Há limite de **um reinício por execução** e intervalo mínimo de **300 segundos**
 entre tentativas de reinício, persistido em `$ESTADO/adb-ultimo-reinicio`.
@@ -234,6 +258,59 @@ O `/health` acrescenta `session`, `pid`, `watchdogAgeMs` e `http` (thread/socket
 ativos, conexões aceitas/concluídas/rejeitadas, workers ativos, fila e última
 conexão aceita). `http.alive` verifica a thread de accept e o socket; não é um
 probe HTTP nem garante que os workers consigam responder.
+
+### Quedas na MIUI 14: diagnóstico de 10/12/2026
+
+No Xiaomi M2101K7BNY, firmware `V14.0.11.0.TKLEUXM` (Android 13), o diário
+registrou 25 encerramentos distintos com `reason=13` e descrição
+`ScreenOffCPUCheckKill`. O `dumpsys activity exit-info` confirmou os registros.
+O processo era encerrado pelo controle de CPU da MIUI com a tela apagada,
+inclusive com `batteryOptimizationIgnored=true`, CPU/Wi-Fi locks ativos,
+rede conectada e câmera pronta. Abrir o aplicativo novamente iniciava outro
+processo, sujeito ao mesmo controle. O watchdog dentro do processo não pode
+recuperá-lo depois que o sistema o mata.
+
+A análise de `miui-services.jar` desse aparelho mostrou que a política 22
+(`ProcessPowerCleaner.killActiveProcess`) consulta os aplicativos bloqueados
+em Recentes antes de matar por CPU. Nesse caminho o firmware passa o UID do
+processo como identificador de usuário; por isso a proteção foi adicionada
+tanto ao usuário 0 quanto à lista global interna `-100`. Isso é diferente
+da isenção de Doze. A lista anterior foi preservada e nenhum pacote de sistema
+foi removido ou desativado.
+
+Comandos **específicos desse firmware**, executados no Pi (a porta de depuração
+pode mudar). Os códigos Binder foram conferidos em `miui-framework.jar` do
+próprio aparelho; não os reutilize em outro firmware sem verificar:
+
+```bash
+SERIAL=10.0.1.23:46473
+adb connect "$SERIAL"
+adb -s "$SERIAL" shell service call ProcessManager 3 s16 net.elbriga.remotecam i32 0 i32 1
+adb -s "$SERIAL" shell service call ProcessManager 3 s16 net.elbriga.remotecam i32 -100 i32 1
+adb -s "$SERIAL" shell settings get system locked_apps
+adb -s "$SERIAL" shell dumpsys ProcessManager
+# Consulta para o UID 10307 observado nesse aparelho (retornou true / 00000001):
+adb -s "$SERIAL" shell service call ProcessManager 9 s16 net.elbriga.remotecam i32 10307
+```
+
+Para desfazer apenas essas inclusões, repita as duas chamadas com o último
+`i32 0` em vez de `i32 1`. A persistência foi conferida em `locked_apps` e
+na seção `LO` de `ProcessManager`; ainda é necessário observar a operação por
+24–72 h e verificar novamente após reiniciar/atualizar o Android. Após a mudança,
+o APK release atualizado capturou JPEG válido de 2448 × 3264 pela rede com
+`mWakefulness=Dozing`, mantendo a mesma sessão do serviço e sem erros.
+
+O cron também estava tentando a porta antiga `46693`, que recusava conexão;
+isso impedia a recuperação pelo ADB. O serial foi atualizado para `46473`,
+e o script agora preserva o valor de `REMOTECAM_ADB_SERIAL` fornecido pelo
+ambiente (antes o sobrescrevia). Sem depuração sem fio ativa e autorizada,
+a recuperação pelo Pi continua indisponível.
+
+A interface agora suspende consultas e enumeração de rede quando está em
+segundo plano. O heartbeat inclui `processCpuTimeMs` (CPU acumulada do processo)
+e `debuggable`; a diferença entre amostras dividida pelo tempo transcorrido
+permite medir CPU sem manter `top` rodando. As threads da câmera continuam
+ativas entre fotos e também consomem CPU; a pausa da UI não elimina esse custo.
 
 Instale o APK debug sem desinstalar a versão anterior:
 

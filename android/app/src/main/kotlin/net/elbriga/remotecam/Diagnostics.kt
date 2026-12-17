@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.os.BatteryManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -66,6 +67,8 @@ internal class Diagnostics(context: Context) {
         (app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memory)
         return JSONObject().put("session", session).put("pid", Process.myPid())
             .put("uptimeMs", SystemClock.elapsedRealtime() - started)
+            .put("processCpuTimeMs", Process.getElapsedCpuTime())
+            .put("debuggable", app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
             .put("interactive", power.isInteractive).put("deviceIdle", power.isDeviceIdleMode)
             .put("powerSave", power.isPowerSaveMode).put("networks", networks)
             .put("batteryTemperatureC", battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)?.div(10.0)
