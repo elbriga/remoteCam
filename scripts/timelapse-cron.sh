@@ -13,14 +13,14 @@ export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 # ===== CONFIGURACAO =====
 # IP exibido no app RemoteCam (a API HTTP nao exige chave).
 REMOTECAM_URL="http://10.0.1.23:8080"
-BACKUP="/srv/backup/remotecam"
+BACKUP="/mnt/pendrive/remotecam"
 BACKUP_USER="fotos"
 BACKUP_HOST="pc"
 BACKUP_PASTA="/home/gabriel/fotos/"
 ESTADO="/var/lib/remotecam"
 # Mesmo usuario que fez adb pair no Pi. Vazio usa o unico dispositivo conectado.
 # Para reconectar automaticamente, informe IP:PORTA da depuracao (nao 8080).
-REMOTECAM_ADB_SERIAL=10.0.1.23:46693
+REMOTECAM_ADB_SERIAL="${REMOTECAM_ADB_SERIAL-10.0.1.23:46473}"
 REMOTECAM_ADB_RECUPERAR="${REMOTECAM_ADB_RECUPERAR:-1}"
 REMOTECAM_ADB_COOLDOWN=300
 ADB_RECUPERACAO_USADA=0
@@ -225,6 +225,131 @@ consultar_saude() {
     return 1
 }
 
+testar_serial_adb() {
+    local serial="$1"
+    local -a alvo=()
+    [[ -z "$serial" ]] || alvo=(-s "$serial")
+    if [[ "$serial" =~ :[0-9]+$ ]]; then
+        timeout -k 1 5 adb connect "$serial" >"$TMP/adb-connect.log" 2>&1 || true
+        log "ADB_CONEXAO serial=$serial detalhe=$(resumo_arquivo "$TMP/adb-connect.log")"
+    fi
+    if ! timeout -k 1 5 adb "${alvo[@]}" get-state >"$TMP/adb-state.log" 2>&1 ||
+       ! grep -qx device "$TMP/adb-state.log"; then
+        return 1
+    fi
+    ADB_ALVO=("${alvo[@]}")
+    if [[ "$serial" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]]; then
+        printf '%s\n' "$serial" >"$TMP/adb-serial" || return 1
+        chmod 600 "$TMP/adb-serial" || return 1
+        mv -f -- "$TMP/adb-serial" "$ESTADO/adb-serial" || return 1
+        log "ADB_PORTA_SALVA serial=$serial arquivo=$ESTADO/adb-serial"
+    fi
+    return 0
+}
+
+# Fallback quando multicast/mDNS nao chega ao Pi. Somente o IP configurado;
+# portas efemeras usadas pela depuracao sem fio, sem dependencias alem de Python.
+descobrir_portas_adb() {
+    timeout -k 1 60 python3 - "$1" <<'PY'
+import asyncio
+import ipaddress
+import sys
+import time
+
+host = str(ipaddress.IPv4Address(sys.argv[1]))
+ports = iter(range(30000, 65536))
+deadline = time.monotonic() + 55
+counts = {'attempted': 0, 'timeouts': 0, 'open': 0}
+
+async def worker():
+    while time.monotonic() < deadline:
+        port = next(ports, None)
+        if port is None:
+            return
+        counts['attempted'] += 1
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 0.8)
+        except asyncio.TimeoutError:
+            counts['timeouts'] += 1
+            continue
+        except OSError:
+            continue
+        writer.close()
+        counts['open'] += 1
+        print(f'{host}:{port}', flush=True)
+
+async def main():
+    await asyncio.gather(*(worker() for _ in range(128)))
+
+asyncio.run(main())
+print(f'scan {host}: {counts}', file=sys.stderr)
+PY
+}
+
+conectar_adb() {
+    local ip serial salvo='' nome tipo endereco resto
+    local -A tentados=()
+    ADB_ALVO=()
+    if ! command -v adb >/dev/null || ! command -v timeout >/dev/null; then
+        log 'ADB_INDISPONIVEL: instale adb e timeout no Pi'
+        return 1
+    fi
+    # USB/serial vazio preserva a selecao explicita ou o unico aparelho conectado.
+    if [[ ! "$REMOTECAM_ADB_SERIAL" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]]; then
+        testar_serial_adb "$REMOTECAM_ADB_SERIAL" && return 0
+        log "ADB_NAO_CONECTADO detalhe=$(resumo_arquivo "$TMP/adb-state.log")"
+        return 1
+    fi
+    ip="${REMOTECAM_ADB_SERIAL%:*}"
+    if [[ -r "$ESTADO/adb-serial" ]]; then
+        read -r salvo < "$ESTADO/adb-serial" || salvo=''
+    fi
+    # Nunca usa um cache de outro IP, nem um serial arbitrario gravado no arquivo.
+    for serial in "$salvo" "$REMOTECAM_ADB_SERIAL"; do
+        [[ "${serial%:*}" == "$ip" && "${serial##*:}" =~ ^[0-9]{1,5}$ ]] || continue
+        (( 10#${serial##*:} >= 1 && 10#${serial##*:} <= 65535 )) || continue
+        [[ -z "${tentados[$serial]:-}" ]] || continue
+        tentados[$serial]=1
+        testar_serial_adb "$serial" && return 0
+    done
+
+    # Aproveita conexoes existentes e anuncios novos antes da busca TCP.
+    timeout -k 1 5 adb devices >"$TMP/adb-devices.log" 2>&1 || true
+    timeout -k 1 5 adb mdns services >"$TMP/adb-mdns.log" 2>&1 || true
+    {
+        awk '$2 == "device" {print $1}' "$TMP/adb-devices.log"
+        while read -r nome tipo endereco resto; do
+            if [[ "$tipo" == _adb-tls-connect._tcp* ]]; then
+                printf '%s\n' "$endereco"
+            fi
+        done < "$TMP/adb-mdns.log"
+    } >"$TMP/adb-candidatos"
+    while read -r serial; do
+        [[ "${serial%:*}" == "$ip" && "${serial##*:}" =~ ^[0-9]{1,5}$ ]] || continue
+        (( 10#${serial##*:} >= 1 && 10#${serial##*:} <= 65535 )) || continue
+        [[ -z "${tentados[$serial]:-}" ]] || continue
+        tentados[$serial]=1
+        testar_serial_adb "$serial" && return 0
+    done < "$TMP/adb-candidatos"
+
+    if command -v python3 >/dev/null; then
+        log "ADB_BUSCA_PORTAS ip=$ip faixa=30000-65535 limite=60s"
+        descobrir_portas_adb "$ip" >"$TMP/adb-portas" 2>"$TMP/adb-busca.err" || true
+        log "ADB_BUSCA_RESULTADO detalhe=$(resumo_arquivo "$TMP/adb-busca.err")"
+        while read -r serial; do
+            [[ "${serial%:*}" == "$ip" && "${serial##*:}" =~ ^[0-9]{1,5}$ ]] || continue
+            (( 10#${serial##*:} >= 1 && 10#${serial##*:} <= 65535 )) || continue
+            [[ -z "${tentados[$serial]:-}" ]] || continue
+            tentados[$serial]=1
+            testar_serial_adb "$serial" && return 0
+        done < "$TMP/adb-portas"
+    else
+        log 'ADB_BUSCA_INDISPONIVEL: instale python3 para procurar portas sem mDNS'
+    fi
+    log "ADB_NAO_CONECTADO ip=$ip detalhe=$(resumo_arquivo "$TMP/adb-state.log")"
+    return 1
+}
+
 reiniciar_app_adb() {
     local motivo="$1" agora ultimo=0 rc=0
     local -a alvo=()
@@ -247,19 +372,8 @@ reiniciar_app_adb() {
         log "ADB_RECUPERACAO_ADIADA cooldown=${REMOTECAM_ADB_COOLDOWN}s"
         return 1
     fi
-    if [[ -n "$REMOTECAM_ADB_SERIAL" ]]; then
-        alvo=(-s "$REMOTECAM_ADB_SERIAL")
-        # A porta pode mudar ao reativar a depuracao sem fio.
-        if [[ "$REMOTECAM_ADB_SERIAL" =~ :[0-9]+$ ]]; then
-            timeout -k 1 5 adb connect "$REMOTECAM_ADB_SERIAL" >"$TMP/adb-connect.log" 2>&1 || true
-            log "ADB_CONEXAO detalhe=$(resumo_arquivo "$TMP/adb-connect.log")"
-        fi
-    fi
-    if ! timeout -k 1 5 adb "${alvo[@]}" get-state >"$TMP/adb-state.log" 2>&1 ||
-       ! grep -qx device "$TMP/adb-state.log"; then
-        log "ADB_NAO_CONECTADO detalhe=$(resumo_arquivo "$TMP/adb-state.log")"
-        return 1
-    fi
+    conectar_adb || return 1
+    alvo=("${ADB_ALVO[@]}")
 
     # Preserva evidencia antes de force-stop; substitui apenas a coleta anterior.
     mkdir -p "$ESTADO/diagnosticos-adb" || return 1
@@ -528,13 +642,16 @@ rotina() {
 }
 
 uso() {
-    echo "Uso: $0 [cron|status|foto [tipo]|sincronizar|remover-fotos-antigas]"
+    echo "Uso: $0 [cron|status|adb|foto [tipo]|sincronizar|remover-fotos-antigas]"
 }
 
 main() {
     preparar "${1:-}" || return 1
 
     case "${1:-}" in
+        adb)
+            conectar_adb
+            ;;
         cron)
             rotina
             ;;
