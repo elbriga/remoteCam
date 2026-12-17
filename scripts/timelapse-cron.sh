@@ -29,6 +29,55 @@ ADB_RECUPERACAO_USADA=0
 log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
 erro() { log "ERRO: $*" >&2; return 1; }
 
+limpar_lock() {
+    local fd pid inicio
+    local -A processos=()
+
+    command -v flock >/dev/null || { erro 'Dependencia ausente: flock'; return 1; }
+    mkdir -p "$ESTADO"
+    chmod 700 "$ESTADO"
+    exec 8>"$ESTADO/cron-start.lock"
+    flock -x 8
+    exec 9>"$ESTADO/execucao.lock"
+
+    if ! flock -n 9; then
+        # Os filhos herdam o descritor 9, mesmo se o script pai ja morreu.
+        # Mantem o mesmo arquivo: apaga-lo criaria um segundo lock independente.
+        exec 9>&-
+        for fd in /proc/[0-9]*/fd/9; do
+            [[ "$fd" -ef "$ESTADO/execucao.lock" ]] || continue
+            pid="${fd#/proc/}"
+            pid="${pid%%/*}"
+            [[ "$pid" != "$$" ]] || continue
+            inicio="$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" || continue
+            processos[$pid]="$inicio"
+        done
+
+        for pid in "${!processos[@]}"; do
+            [[ "/proc/$pid/fd/9" -ef "$ESTADO/execucao.lock" &&
+               "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" == "${processos[$pid]}" ]] || continue
+            log "LIMPA_ENCERRANDO pid=$pid"
+            kill -TERM "$pid" 2>/dev/null || true
+        done
+
+        exec 9>"$ESTADO/execucao.lock"
+        if ! flock -w 4 9; then
+            for pid in "${!processos[@]}"; do
+                [[ "/proc/$pid/fd/9" -ef "$ESTADO/execucao.lock" &&
+                   "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" == "${processos[$pid]}" ]] || continue
+                log "LIMPA_FORCANDO pid=$pid"
+                kill -KILL "$pid" 2>/dev/null || true
+            done
+            flock -w 5 9 || { erro 'Nao foi possivel liberar o lock'; return 1; }
+        fi
+    fi
+
+    rm -f -- "$ESTADO/cron.pid"
+    log 'LOCK_LIMPO: rotina liberada; nenhuma foto removida'
+    exec 9>&-
+    exec 8>&-
+}
+
 interromper_cron_anterior() {
     local pid inicio atual sid cmd
 
@@ -102,13 +151,10 @@ preparar() {
     mkdir -p "$ESTADO" "$BACKUP"
     chmod 700 "$ESTADO"
 
+    # Serializa as inicializacoes com o cron e com o comando limpa.
+    exec 8>"$ESTADO/cron-start.lock"
+    flock -x 8
     exec 9>"$ESTADO/execucao.lock"
-
-    # Serializa a inicializacao de dois crons concorrentes
-    if [[ "$MODO" == cron ]]; then
-        exec 8>"$ESTADO/cron-start.lock"
-        flock -x 8
-    fi
 
     if ! flock -n 9; then
         if [[ "$MODO" != cron ]] ||
@@ -125,10 +171,9 @@ preparar() {
 
         printf '%s %s\n' "$$" "$CRON_START" \
             > "$ESTADO/cron.pid"
-
-        flock -u 8
-        exec 8>&-
     fi
+    flock -u 8
+    exec 8>&-
 
     TMP="$(mktemp -d "$ESTADO/tmp.XXXXXXXX")"
 
@@ -642,10 +687,15 @@ rotina() {
 }
 
 uso() {
-    echo "Uso: $0 [cron|status|adb|foto [tipo]|sincronizar|remover-fotos-antigas]"
+    echo "Uso: $0 [cron|status|adb|foto [tipo]|sincronizar|remover-fotos-antigas|limpa]"
 }
 
 main() {
+    # A recuperacao funciona mesmo sem as dependencias de captura/backup.
+    if [[ "${1:-}" == limpa ]]; then
+        limpar_lock
+        return $?
+    fi
     preparar "${1:-}" || return 1
 
     case "${1:-}" in

@@ -173,6 +173,19 @@ Para descobrir/conectar e atualizar o arquivo **sem reiniciar o aplicativo**:
 cat /var/lib/remotecam/adb-serial
 ```
 
+Se aparecer `ROTINA_OCUPADA` e a execucao estiver travada, libere com o mesmo
+usuario do cron (ou root):
+
+```bash
+./scripts/timelapse-cron.sh limpa
+./scripts/timelapse-cron.sh foto
+```
+
+`limpa` interrompe a execucao manual ou cron que segura o lock, incluindo
+filhos que herdaram o lock, e forca o encerramento apos 4 segundos se preciso.
+Confirma a liberacao e remove o registro `cron.pid`, sem apagar fotos ou o
+arquivo de lock. O agendamento do cron continua ativo.
+
 Se a depuração estiver desligada ou sem autorização, o script registra
 `ADB_NAO_CONECTADO`, preserva o cache anterior e não consegue reiniciar o app.
 Não faz pareamento automático. Procure também `ADB_BUSCA_PORTAS` e
